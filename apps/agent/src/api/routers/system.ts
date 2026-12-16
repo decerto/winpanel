@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import dns from 'node:dns/promises';
+import { isIPv4 } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { TRPCError } from '@trpc/server';
@@ -8,6 +9,7 @@ import { CADDY_ADMIN_PORT, PANEL_PORT, STALWART_HTTP_PORT, type GameServerState 
 import { z } from 'zod';
 import { adminProcedure, router, superadminProcedure, type RequestContext } from '../trpc.js';
 import { localAddresses, resolvePanelTls } from '../../tls/panel-certificate.js';
+import { serverAddressInfo, storePreferredServerIpv4 } from '../../network/server-address.js';
 import {
   PanelHostnameError,
   normalisePanelHostname,
@@ -201,13 +203,8 @@ export const systemRouter = router({
     return {
       version,
       hostname: os.hostname(),
-      /**
-       * Every address the machine answers on. The first IPv4 is the panel's
-       * best guess at the public one, but behind NAT or a floating IP it can
-       * be wrong, so the panel offers rather than assumes.
-       */
       addresses,
-      suggestedIpv4: addresses.find((address) => !address.includes(':')) ?? null,
+      ...serverAddressInfo(ctx.app.db, addresses),
       httpsEnabled: ctx.app.config.httpsEnabled,
       ports: {
         panel: PANEL_PORT,
@@ -225,6 +222,21 @@ export const systemRouter = router({
       uptimeSeconds: Math.floor(process.uptime()),
     };
   }),
+
+  setPreferredIpv4: superadminProcedure
+    .input(z.object({ ipv4: z.string().max(15).nullable() }))
+    .mutation(({ ctx, input }) => {
+      const addresses = localAddresses();
+      if (input.ipv4 !== null && (!isIPv4(input.ipv4) || !addresses.includes(input.ipv4))) {
+        throw new TRPCError({
+          code: 'BAD_REQUEST',
+          message: 'Choose an IPv4 address currently detected on this server.',
+        });
+      }
+
+      storePreferredServerIpv4(ctx.app.db, input.ipv4);
+      return { addresses, ...serverAddressInfo(ctx.app.db, addresses) };
+    }),
 
   releases: superadminProcedure.query(() => listOfficialReleases()),
 
@@ -274,7 +286,7 @@ export const systemRouter = router({
       fingerprint: current?.fingerprint ?? null,
       /** Null when the name does not resolve at all yet. */
       dnsPointsHere: hostname ? await panelHostnamePointsHere(hostname) : null,
-      suggestedIpv4: localAddresses().find((address) => !address.includes(':')) ?? null,
+      suggestedIpv4: serverAddressInfo(ctx.app.db).suggestedIpv4,
     };
   }),
 

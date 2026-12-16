@@ -43,6 +43,13 @@ type OfficialReleases = Awaited<ReturnType<typeof api.system.releases.query>>;
 type OfficialRelease = OfficialReleases['releases'][number];
 
 const info = ref<SystemInfo | null>(null);
+const preferredIpv4Draft = ref<string | null>(null);
+const preferredIpv4 = computed({
+  get: () => preferredIpv4Draft.value ?? info.value?.preferredIpv4 ?? '',
+  set: (value: string) => { preferredIpv4Draft.value = value; },
+});
+const ipv4Options = computed(() => [...new Set(info.value?.addresses.filter((address) => !address.includes(':')))]);
+const preferredIpv4Busy = ref(false);
 
 /** Owner-only sections. Re-read by every refresh, not fetched once at setup. */
 const isOwner = ref(false);
@@ -119,6 +126,27 @@ function stopPanelPoll(): void {
 }
 
 onUnmounted(stopPanelPoll);
+
+async function savePreferredIpv4(): Promise<void> {
+  if (!info.value || preferredIpv4Busy.value) return;
+  preferredIpv4Busy.value = true;
+  error.value = null;
+  notice.value = null;
+
+  try {
+    const result = await api.system.setPreferredIpv4.mutate({ ipv4: preferredIpv4.value || null });
+    info.value = { ...info.value, ...result };
+    preferredIpv4Draft.value = null;
+    if (panelCertificate.value) {
+      panelCertificate.value = { ...panelCertificate.value, suggestedIpv4: result.suggestedIpv4 };
+    }
+    notice.value = 'Server address saved.';
+  } catch (err) {
+    error.value = describeError(err);
+  } finally {
+    preferredIpv4Busy.value = false;
+  }
+}
 
 async function loadPanelCertificate({ adoptHostname = false } = {}): Promise<void> {
   try {
@@ -1514,6 +1542,33 @@ async function installUpdate(): Promise<void> {
           <dd class="mt-0.5 break-all font-mono text-sm text-ink">{{ info.paths.root }}</dd>
         </div>
       </dl>
+
+      <form
+        v-if="isOwner && (ipv4Options.length || info.preferredIpv4)"
+        class="mt-5"
+        @submit.prevent="savePreferredIpv4"
+      >
+        <label for="preferred-ipv4" class="label">Preferred IPv4</label>
+        <div class="mt-1 flex flex-wrap gap-2">
+          <select id="preferred-ipv4" v-model="preferredIpv4" class="field min-w-48" :disabled="preferredIpv4Busy">
+            <option value="">Automatic</option>
+            <option v-if="info.preferredIpv4 && !ipv4Options.includes(info.preferredIpv4)" :value="info.preferredIpv4" disabled>
+              {{ info.preferredIpv4 }} (not detected)
+            </option>
+            <option v-for="address in ipv4Options" :key="address" :value="address">{{ address }}</option>
+          </select>
+          <button
+            type="submit"
+            class="btn btn-primary"
+            :disabled="preferredIpv4Busy || preferredIpv4 === (info.preferredIpv4 ?? '')"
+          >
+            {{ preferredIpv4Busy ? 'Saving...' : 'Save address' }}
+          </button>
+        </div>
+        <p v-if="info.suggestedIpv4" class="mt-1.5 text-xs text-ink-faint">
+          Active IPv4: <span class="font-mono">{{ info.suggestedIpv4 }}</span>
+        </p>
+      </form>
 
       <AlertMessage v-if="!info.httpsEnabled" tone="warning" class="mt-5">
         This panel is being served without encryption. Anyone on the network between you and it

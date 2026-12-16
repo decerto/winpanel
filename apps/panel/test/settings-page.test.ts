@@ -3,6 +3,12 @@ import { flushPromises, mount } from '@vue/test-utils';
 
 const state = vi.hoisted(() => ({
   saved: [] as any[],
+  role: 'superadmin',
+  saveIpv4: vi.fn(async ({ ipv4 }: { ipv4: string | null }) => ({
+    addresses: ['100.80.20.30', '37.20.30.40', 'fe80::5'],
+    preferredIpv4: ipv4,
+    suggestedIpv4: ipv4 ?? '37.20.30.40',
+  })),
   settings: {
     mode: 'local',
     fromAddress: 'existing@example.com',
@@ -37,18 +43,21 @@ const state = vi.hoisted(() => ({
 
 vi.mock('../src/lib/api', () => ({
   api: {
-    auth: { me: { query: vi.fn(async () => ({ id: 'owner', role: 'superadmin' })) } },
+    auth: { me: { query: vi.fn(async () => ({ id: 'owner', role: state.role })) } },
     system: {
       info: {
         query: vi.fn(async () => ({
           version: '1.13.2',
           hostname: 'server',
-          addresses: ['192.0.2.10'],
+          addresses: ['100.80.20.30', '37.20.30.40', 'fe80::5'],
+          preferredIpv4: null,
+          suggestedIpv4: '37.20.30.40',
           uptimeSeconds: 60,
           paths: { root: 'C:\\WinPanel', sites: 'C:\\Sites' },
           httpsEnabled: true,
         })),
       },
+      setPreferredIpv4: { mutate: state.saveIpv4 },
       backgroundServices: { query: vi.fn(async () => []) },
       panelCertificate: {
         query: vi.fn(async () => ({
@@ -82,6 +91,8 @@ const wrappers: any[] = [];
 
 beforeEach(() => {
   state.saved = [];
+  state.role = 'superadmin';
+  state.saveIpv4.mockClear();
   state.settings = {
     mode: 'local',
     fromAddress: 'existing@example.com',
@@ -122,6 +133,36 @@ async function render() {
 function senderForm(wrapper: any) {
   return wrapper.findAll('form').find((form: any) => form.find('#panel-email-address').exists());
 }
+
+describe('Settings preferred IPv4', () => {
+  it('lets the owner choose a detected IPv4 or reset to automatic', async () => {
+    const wrapper = await render();
+    const select = wrapper.get('#preferred-ipv4');
+    const form = wrapper.get('form:has(#preferred-ipv4)');
+    expect(select.findAll('option').map((option: any) => option.text())).toEqual([
+      'Automatic', '100.80.20.30', '37.20.30.40',
+    ]);
+
+    await select.setValue('100.80.20.30');
+    await form.trigger('submit');
+    await flushPromises();
+    expect(state.saveIpv4).toHaveBeenLastCalledWith({ ipv4: '100.80.20.30' });
+    expect(form.text()).toContain('Active IPv4: 100.80.20.30');
+
+    await select.setValue('');
+    await form.trigger('submit');
+    await flushPromises();
+    expect(state.saveIpv4).toHaveBeenLastCalledWith({ ipv4: null });
+    expect(form.text()).toContain('Active IPv4: 37.20.30.40');
+  });
+
+  it('is read-only for administrators who do not own the server', async () => {
+    state.role = 'admin';
+    const wrapper = await render();
+    expect(wrapper.find('#preferred-ipv4').exists()).toBe(false);
+    expect(wrapper.text()).toContain('100.80.20.30, 37.20.30.40, fe80::5');
+  });
+});
 
 describe('Settings panel email sender modes', () => {
   it('offers three modes and reuses a selected existing mailbox', async () => {

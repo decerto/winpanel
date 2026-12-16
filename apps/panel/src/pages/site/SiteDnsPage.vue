@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, inject, onUnmounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import { CloudCog, ExternalLink, Globe2, RefreshCw, Trash2 } from 'lucide-vue-next';
-import { CLOUDFLARE_TOKEN_PERMISSION_ROWS, roleAtLeast, type UserRole } from '@winpanel/shared';
+import { Cloud, CloudCog, CloudOff, ExternalLink, Globe2, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next';
+import { CLOUDFLARE_TOKEN_PERMISSION_ROWS, DnsRecordType, roleAtLeast, validateDnsRecord, type UserRole } from '@winpanel/shared';
 import { api, describeError } from '../../lib/api';
 import { siteContextKey } from '../../lib/site-context';
 import AlertMessage from '../../components/AlertMessage.vue';
@@ -38,6 +38,9 @@ type Zone = Awaited<ReturnType<typeof api.dns.zones.query>>[number];
 type ZoneRecord = Awaited<ReturnType<typeof api.dns.records.query>>[number];
 type Connection = Awaited<ReturnType<typeof api.dns.status.query>>;
 type Plan = Awaited<ReturnType<typeof api.dns.previewPointDomain.query>>;
+type RecordInput = Parameters<typeof api.dns.createRecord.mutate>[0];
+type RecordScope = Pick<RecordInput, 'slug' | 'zoneId'>;
+type RecordFields = Omit<RecordInput, keyof RecordScope>;
 
 const slug = computed(() => route.params['slug'] as string);
 
@@ -47,6 +50,12 @@ const records = ref<ZoneRecord[] | null>(null);
 
 const loading = ref(true);
 const busy = ref(false);
+const recordBusy = ref(false);
+const recordsLoading = ref(false);
+const recordError = ref<string | null>(null);
+const selectedZoneId = ref('');
+const editingRecord = ref<ZoneRecord | null>(null);
+const draft = ref<RecordFields | null>(null);
 const error = ref<string | null>(null);
 const notice = ref<string | null>(null);
 
@@ -56,6 +65,7 @@ const role = ref<UserRole | null>(null);
 const isAdmin = computed(() => role.value !== null && roleAtLeast(role.value, 'admin'));
 
 const serverIpv4 = ref(localStorage.getItem(IP_STORAGE_KEY) ?? '');
+let loadedServerIpv4 = false;
 const proxied = ref(false);
 const repointStale = ref(true);
 
@@ -71,9 +81,16 @@ const parentSlug = computed(() => site.value?.parentSlug ?? null);
 const zone = computed(() => {
   const domain = primaryDomain.value.toLowerCase();
   if (!domain) return null;
-  return (
-    zones.value.find((z) => domain === z.name || domain.endsWith(`.${z.name}`)) ?? null
-  );
+  return zones.value
+    .filter((entry) => domain === entry.name || domain.endsWith(`.${entry.name}`))
+    .sort((left, right) => right.name.length - left.name.length)[0] ?? null;
+});
+const recordZone = computed(() =>
+  zones.value.find((entry) => entry.id === selectedZoneId.value) ?? zone.value ?? zones.value[0] ?? null,
+);
+const recordBaseName = computed(() => {
+  const zoneName = recordZone.value?.name ?? '';
+  return site.value?.domains.find((domain) => domain === zoneName || domain.endsWith(`.${zoneName}`)) ?? zoneName;
 });
 
 const looksLikeIpv4 = computed(() =>
@@ -87,14 +104,30 @@ const pending = computed(
 
 const removals = computed(() => pending.value.filter((change) => change.action === 'delete'));
 
-/** Records that concern this site, rather than the whole zone. */
-const relevant = computed(() => {
-  const domains = (site.value?.domains ?? []).map((d) => d.toLowerCase());
-  return (records.value ?? []).filter((record) => {
-    const name = record.name.toLowerCase();
-    return domains.some((domain) => name === domain || name.endsWith(`.${domain}`));
-  });
-});
+async function loadRecords(): Promise<void> {
+  const zoneId = recordZone.value?.id;
+  const siteSlug = slug.value;
+  if (!zoneId) {
+    records.value = null;
+    return;
+  }
+  recordsLoading.value = true;
+  recordError.value = null;
+  try {
+    const result = await api.dns.records.query({ slug: siteSlug, zoneId });
+    if (slug.value === siteSlug && recordZone.value?.id === zoneId) records.value = result;
+  } catch (err) {
+    recordError.value = describeError(err);
+  } finally {
+    recordsLoading.value = false;
+  }
+}
+
+async function selectRecordZone(zoneId: string): Promise<void> {
+  selectedZoneId.value = zoneId;
+  records.value = null;
+  await loadRecords();
+}
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -105,17 +138,18 @@ async function load(): Promise<void> {
     role.value = me?.role ?? null;
     connection.value = await api.dns.status.query({ slug: slug.value });
 
-    if (!serverIpv4.value && isAdmin.value) {
+    if (!loadedServerIpv4 && isAdmin.value) {
       const info = await api.system.info.query().catch(() => null);
-      if (info?.suggestedIpv4) serverIpv4.value = info.suggestedIpv4;
+      if (info?.suggestedIpv4 && (!serverIpv4.value || info.preferredIpv4 === info.suggestedIpv4)) {
+        serverIpv4.value = info.suggestedIpv4;
+      }
+      loadedServerIpv4 = info !== null;
     }
 
     if (!connection.value.connected) return;
 
     zones.value = await api.dns.zones.query({ slug: slug.value });
-    records.value = zone.value
-      ? await api.dns.records.query({ slug: slug.value, zoneId: zone.value.id })
-      : null;
+    await loadRecords();
     await refreshPlan();
   } catch (err) {
     error.value = describeError(err);
@@ -200,6 +234,7 @@ async function forgetToken(): Promise<void> {
 }
 
 async function pointHere(): Promise<void> {
+  if (busy.value || recordBusy.value || draft.value) return;
   /*
    * Deletions are the only irreversible part, and they are also the part
    * nobody expects, so they are the only part worth interrupting for.
@@ -244,19 +279,134 @@ async function pointHere(): Promise<void> {
   }
 }
 
-async function removeRecord(recordId: string, name: string): Promise<void> {
-  if (!zone.value) return;
-  if (!window.confirm(`Delete the DNS record for ${name}? This takes effect immediately.`)) return;
+function proxyableType(type: ZoneRecord['type']): boolean {
+  return type === 'A' || type === 'AAAA' || type === 'CNAME';
+}
+
+function canToggleProxy(record: ZoneRecord): boolean {
+  return record.proxied || (
+    proxyableType(record.type) && record.proxiable !== false &&
+    validateDnsRecord({ ...record, proxied: true }).ok
+  );
+}
+
+async function writeRecord(
+  write: (scope: RecordScope) => Promise<{ record?: ZoneRecord; removedId?: string; message: string }>,
+  closeEditor = false,
+): Promise<void> {
+  const zoneId = recordZone.value?.id;
+  if (!zoneId || recordBusy.value || recordsLoading.value || busy.value) return;
+  const siteSlug = slug.value;
+  recordBusy.value = true;
+  recordError.value = null;
+  notice.value = null;
 
   try {
-    await api.dns.deleteRecord.mutate({ slug: slug.value, zoneId: zone.value.id, recordId });
-    await load();
+    const result = await write({ slug: siteSlug, zoneId });
+    if (slug.value !== siteSlug || recordZone.value?.id !== zoneId) return;
+    const updated = result.record;
+    if (updated) {
+      const current = records.value ?? [];
+      records.value = current.some((row) => row.id === updated.id)
+        ? current.map((row) => row.id === updated.id ? { ...row, ...updated } : row)
+        : [...current, updated];
+    }
+    if (result.removedId) records.value = records.value?.filter((row) => row.id !== result.removedId) ?? null;
+    if (closeEditor) closeRecordEditor();
+    notice.value = result.message;
+    if (zone.value?.id === zoneId) void refreshPlan();
   } catch (err) {
-    error.value = describeError(err);
+    recordError.value = describeError(err);
+  } finally {
+    recordBusy.value = false;
   }
 }
 
-watch(primaryDomain, load, { immediate: true });
+async function toggleRecordProxy(record: ZoneRecord): Promise<void> {
+  const recordId = record.id;
+  if (!recordId || !canToggleProxy(record)) return;
+  await writeRecord(async (scope) => {
+    const updated = await api.dns.updateRecord.mutate({
+      ...scope, recordId, changes: { proxied: !record.proxied },
+    });
+    return { record: updated, message: updated.proxied ? 'Record is now proxied.' : 'Record is now DNS only.' };
+  });
+}
+
+function openRecordEditor(record?: ZoneRecord): void {
+  recordError.value = null;
+  editingRecord.value = record ?? null;
+  draft.value = {
+    type: record?.type ?? 'A',
+    name: record?.name ?? recordBaseName.value,
+    content: record?.content ?? '',
+    ttl: record?.ttl ?? 1,
+    priority: record?.priority ?? 10,
+    proxied: record?.proxied ?? false,
+  };
+}
+
+function closeRecordEditor(): void {
+  draft.value = null;
+  editingRecord.value = null;
+  recordError.value = null;
+}
+
+async function saveRecord(): Promise<void> {
+  if (!draft.value) return;
+  const input = draft.value;
+  const name = input.name.trim().toLowerCase();
+  const qualifiedName = name === '@' ? recordBaseName.value
+    : name.includes('.') ? name.replace(/\.$/, '') : `${name}.${recordBaseName.value}`;
+  const proxy = input.proxied && proxyableType(input.type);
+  const fields: RecordFields = {
+    type: input.type, name: qualifiedName, content: input.content,
+    ttl: proxy ? 1 : input.ttl, proxied: proxy,
+    ...(input.type === 'MX' ? { priority: input.priority } : {}),
+  };
+  const original = editingRecord.value;
+  if (!original?.id) {
+    await writeRecord(async (scope) => ({
+      record: await api.dns.createRecord.mutate({ ...scope, ...fields }),
+      message: 'DNS record added.',
+    }), true);
+    return;
+  }
+
+  const recordId = original.id;
+  const changes = {
+    ...(fields.type !== original.type ? { type: fields.type } : {}),
+    ...(fields.name !== original.name ? { name: fields.name } : {}),
+    ...(fields.content !== original.content ? { content: fields.content } : {}),
+    ...(fields.ttl !== original.ttl ? { ttl: fields.ttl } : {}),
+    ...(fields.proxied !== original.proxied ? { proxied: fields.proxied } : {}),
+    ...(fields.priority !== undefined && fields.priority !== original.priority ? { priority: fields.priority } : {}),
+  };
+  if (Object.keys(changes).length === 0) {
+    closeRecordEditor();
+    return;
+  }
+  await writeRecord(async (scope) => ({
+    record: await api.dns.updateRecord.mutate({ ...scope, recordId, changes }),
+    message: 'DNS record saved.',
+  }), true);
+}
+
+async function removeRecord(record: ZoneRecord): Promise<void> {
+  const recordId = record.id;
+  if (!recordId || !window.confirm(`Delete ${record.type} ${record.name} (${record.content})? This takes effect immediately.`)) return;
+  await writeRecord(async (scope) => {
+    await api.dns.deleteRecord.mutate({ ...scope, recordId });
+    return { removedId: recordId, message: 'DNS record deleted.' };
+  });
+}
+
+watch([slug, primaryDomain], () => {
+  closeRecordEditor();
+  selectedZoneId.value = '';
+  records.value = null;
+  void load();
+}, { immediate: true });
 
 /*
  * Debounced: the address field is typed into a character at a time, and
@@ -459,7 +609,7 @@ onUnmounted(() => clearTimeout(planTimer));
               <button
                 type="button"
                 class="btn btn-primary mb-1"
-                :disabled="!looksLikeIpv4 || busy"
+                :disabled="!looksLikeIpv4 || busy || recordBusy || !!draft"
                 @click="pointHere"
               >
                 <RefreshCw v-if="busy" :size="15" class="animate-spin" aria-hidden="true" />
@@ -529,35 +679,104 @@ onUnmounted(() => clearTimeout(planTimer));
           </div>
         </section>
 
-        <section v-if="zone" class="card overflow-hidden">
-          <div class="flex items-center justify-between border-b border-line px-5 py-3">
+        <section v-if="recordZone" class="card">
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
             <h3 class="text-sm font-semibold text-ink">
-              Records in <span class="font-mono text-brand-bright">{{ zone.name }}</span>
+              Records in <span class="break-all font-mono text-brand-bright">{{ recordZone.name }}</span>
             </h3>
-            <button type="button" class="btn btn-ghost btn-sm" @click="load">Refresh</button>
+            <div class="flex flex-wrap items-center gap-2">
+              <select
+                v-if="zones.length > 1"
+                class="field max-w-full"
+                aria-label="Cloudflare zone"
+                :value="recordZone.id"
+                :disabled="recordsLoading || recordBusy || !!draft"
+                @change="selectRecordZone(($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="entry in zones" :key="entry.id" :value="entry.id">{{ entry.name }}</option>
+              </select>
+              <Tooltip text="Refresh DNS records">
+                <button type="button" class="btn btn-ghost btn-sm" aria-label="Refresh DNS records" :disabled="recordsLoading || recordBusy || !!draft" @click="loadRecords">
+                  <RefreshCw :size="15" aria-hidden="true" />
+                </button>
+              </Tooltip>
+              <button type="button" class="btn btn-primary btn-sm" :disabled="recordsLoading || recordBusy || busy || !!draft" @click="openRecordEditor()">
+                <Plus :size="15" aria-hidden="true" /> Add record
+              </button>
+            </div>
           </div>
 
+          <form v-if="draft" class="space-y-4 border-b border-line px-5 py-4" @submit.prevent="saveRecord">
+            <h4 class="text-sm font-semibold text-ink">{{ editingRecord ? 'Edit DNS record' : 'New DNS record' }}</h4>
+            <div class="grid gap-3 sm:grid-cols-2">
+              <label class="label">
+                Type
+                <select v-model="draft.type" class="field mt-1" :disabled="recordBusy">
+                  <option v-for="type in DnsRecordType.options" :key="type" :value="type">{{ type }}</option>
+                </select>
+              </label>
+              <label class="label">
+                Name
+                <input v-model="draft.name" class="field mt-1" type="text" autocomplete="off" spellcheck="false" maxlength="255" required :disabled="recordBusy" />
+              </label>
+              <label class="label sm:col-span-2">
+                Value
+                <input
+                  v-model="draft.content"
+                  class="field mt-1"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  maxlength="2048"
+                  required
+                  :disabled="recordBusy"
+                  :placeholder="draft.type === 'SRV' ? '10 5 443 sip.example.com' : draft.type === 'CAA' ? '0 issue &quot;letsencrypt.org&quot;' : undefined"
+                />
+              </label>
+              <label class="label">
+                TTL (seconds, 1 for automatic)
+                <input v-model.number="draft.ttl" class="field mt-1" type="number" min="1" max="86400" required :disabled="recordBusy || (draft.proxied && proxyableType(draft.type))" />
+              </label>
+              <label v-if="draft.type === 'MX'" class="label">
+                Priority
+                <input v-model.number="draft.priority" class="field mt-1" type="number" min="0" max="65535" required :disabled="recordBusy" />
+              </label>
+            </div>
+            <label v-if="proxyableType(draft.type)" class="flex items-center gap-2 text-sm text-ink">
+              <input v-model="draft.proxied" type="checkbox" :disabled="recordBusy" />
+              Route traffic through Cloudflare
+            </label>
+            <div class="flex flex-wrap gap-2">
+              <button type="submit" class="btn btn-primary btn-sm" :disabled="recordBusy">{{ recordBusy ? 'Saving...' : 'Save record' }}</button>
+              <button type="button" class="btn btn-ghost btn-sm" :disabled="recordBusy" @click="closeRecordEditor">Cancel</button>
+            </div>
+          </form>
+
+          <AlertMessage v-if="recordError" tone="danger" class="m-4">{{ recordError }}</AlertMessage>
+          <LoadingBlock v-if="recordsLoading && records === null" class="h-24" />
           <EmptyState
-            v-if="relevant.length === 0"
+            v-else-if="records?.length === 0"
             :icon="Globe2"
             title="No records for this website yet"
-            description="Use the action above and the panel will create the ones it needs."
+            description="This zone has no records within the website's configured domains."
             flush
           />
 
-          <table v-else class="w-full text-sm">
+          <div v-else-if="records?.length" class="overflow-x-auto">
+          <table class="w-full text-sm">
             <thead>
               <tr class="text-left text-xs uppercase tracking-wide text-ink-faint">
                 <th class="px-5 py-2 font-medium">Type</th>
                 <th class="px-5 py-2 font-medium">Name</th>
                 <th class="px-5 py-2 font-medium">Points to</th>
+                <th class="px-5 py-2 font-medium">TTL</th>
                 <th class="px-5 py-2 font-medium">Cloudflare</th>
                 <th class="px-5 py-2"><span class="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody class="divide-y divide-line">
               <tr
-                v-for="record in relevant"
+                v-for="record in records"
                 :key="record.id ?? record.name"
                 class="transition-colors hover:bg-white/[0.03]"
               >
@@ -570,19 +789,50 @@ onUnmounted(() => clearTimeout(planTimer));
                   </span>
                 </td>
                 <td class="px-5 py-2.5 font-mono text-ink">{{ record.name }}</td>
-                <td class="max-w-xs truncate px-5 py-2.5 font-mono text-ink-muted">
+                <td class="max-w-xs truncate px-5 py-2.5 font-mono text-ink-muted" :title="record.content">
+                  <template v-if="record.type === 'MX' && record.priority !== undefined">{{ record.priority }} </template>
                   {{ record.content }}
                 </td>
-                <td class="px-5 py-2.5 text-xs text-ink-muted">
-                  {{ record.proxied ? 'Proxied' : 'Direct' }}
+                <td class="whitespace-nowrap px-5 py-2.5 text-xs text-ink-muted">
+                  {{ record.ttl === 1 ? 'Auto' : `${record.ttl}s` }}
                 </td>
-                <td class="px-5 py-2.5 text-right">
+                <td class="px-5 py-2.5 text-xs text-ink-muted">
+                  <Tooltip v-if="record.id && canToggleProxy(record)" :text="record.proxied ? 'Switch to DNS only' : 'Enable Cloudflare proxy'">
+                    <button
+                      type="button"
+                      role="switch"
+                      class="btn btn-ghost btn-sm whitespace-nowrap"
+                      :aria-label="`Cloudflare proxy for ${record.type} ${record.name} (${record.content})`"
+                      :aria-checked="record.proxied"
+                      :disabled="recordBusy || recordsLoading || busy || !!draft"
+                      @click="toggleRecordProxy(record)"
+                    >
+                      <Cloud v-if="record.proxied" :size="15" class="text-brand-bright" aria-hidden="true" />
+                      <CloudOff v-else :size="15" aria-hidden="true" />
+                      {{ record.proxied ? 'Proxied' : 'DNS only' }}
+                    </button>
+                  </Tooltip>
+                  <span v-else>DNS only</span>
+                </td>
+                <td class="whitespace-nowrap px-5 py-2.5 text-right">
+                  <Tooltip v-if="record.id && DnsRecordType.safeParse(record.type).success" :text="`Edit ${record.name}`">
+                    <button
+                      type="button"
+                      class="rounded-md p-1.5 text-ink-faint hover:bg-brand-soft hover:text-brand-bright"
+                      :aria-label="`Edit ${record.type} ${record.name} (${record.content})`"
+                      :disabled="recordBusy || recordsLoading || busy || !!draft"
+                      @click="openRecordEditor(record)"
+                    >
+                      <Pencil :size="14" aria-hidden="true" />
+                    </button>
+                  </Tooltip>
                   <Tooltip v-if="record.id" :text="`Delete ${record.name}`">
                     <button
                       type="button"
                       class="rounded-md p-1.5 text-ink-faint hover:bg-danger-soft hover:text-danger"
-                      :aria-label="`Delete ${record.name}`"
-                      @click="removeRecord(record.id, record.name)"
+                      :aria-label="`Delete ${record.type} ${record.name} (${record.content})`"
+                      :disabled="recordBusy || recordsLoading || busy || !!draft"
+                      @click="removeRecord(record)"
                     >
                       <Trash2 :size="14" aria-hidden="true" />
                     </button>
@@ -591,6 +841,7 @@ onUnmounted(() => clearTimeout(planTimer));
               </tr>
             </tbody>
           </table>
+          </div>
         </section>
       </template>
     </template>

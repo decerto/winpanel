@@ -739,6 +739,60 @@ describe('account email and password recovery', () => {
   });
 });
 
+describe('server connection addresses', () => {
+  it('suggests the public IPv4 when Tailscale is listed first', async () => {
+    const cookie = await completeSetup();
+    const interfaces = vi.spyOn(os, 'networkInterfaces').mockReturnValue({
+      Tailscale: [{
+        address: '100.80.20.30', family: 'IPv4', internal: false,
+        cidr: '100.80.20.30/32', netmask: '255.255.255.255', mac: '',
+      }],
+      Ethernet: [{
+        address: '37.20.30.40', family: 'IPv4', internal: false,
+        cidr: '37.20.30.40/24', netmask: '255.255.255.0', mac: '',
+      }],
+    });
+
+    try {
+      const response = await call('GET', 'system.info', undefined, cookie);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data).toMatchObject({
+        addresses: ['100.80.20.30', '37.20.30.40'],
+        preferredIpv4: null,
+        suggestedIpv4: '37.20.30.40',
+      });
+
+      const choose = await call('POST', 'system.setPreferredIpv4', { ipv4: '100.80.20.30' }, cookie);
+      expect(choose.status).toBe(200);
+      expect(choose.body.result.data).toMatchObject({
+        preferredIpv4: '100.80.20.30', suggestedIpv4: '100.80.20.30',
+      });
+      const rejected = await call('POST', 'system.setPreferredIpv4', { ipv4: '37.20.30.41' }, cookie);
+      expect(rejected.status).toBe(400);
+
+      const saved = await call('GET', 'system.info', undefined, cookie);
+      expect(saved.body.result.data).toMatchObject({
+        preferredIpv4: '100.80.20.30', suggestedIpv4: '100.80.20.30',
+      });
+
+      const { Ethernet } = os.networkInterfaces();
+      interfaces.mockReturnValueOnce({ Ethernet });
+      const disconnected = await call('GET', 'system.info', undefined, cookie);
+      expect(disconnected.body.result.data).toMatchObject({
+        preferredIpv4: '100.80.20.30', suggestedIpv4: '37.20.30.40',
+      });
+
+      const automatic = await call('POST', 'system.setPreferredIpv4', { ipv4: null }, cookie);
+      expect(automatic.status).toBe(200);
+      expect(automatic.body.result.data).toMatchObject({
+        preferredIpv4: null, suggestedIpv4: '37.20.30.40',
+      });
+    } finally {
+      interfaces.mockRestore();
+    }
+  });
+});
+
 describe('batched requests', () => {
   /*
    * The client packs every query a page fires in one tick into a single

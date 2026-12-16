@@ -56,6 +56,7 @@ import {
   type DatabaseNetworkMode,
 } from '../../databases/network.js';
 import { localAddresses } from '../../tls/panel-certificate.js';
+import { advertisedServerHost } from '../../network/server-address.js';
 
 /**
  * Databases, across every engine the server has.
@@ -123,7 +124,7 @@ function asTrpcError(error: unknown, fallback: string): TRPCError {
 }
 
 /** One database, as the panel lists it. Never includes the password. */
-function present(record: DatabaseSummary) {
+function present(record: DatabaseSummary, remoteHost: string) {
   const info = databaseEngineInfo(record.engine);
 
   return {
@@ -139,7 +140,7 @@ function present(record: DatabaseSummary) {
     sizeLimitBytes: record.sizeLimitBytes,
     network: record.network,
     createdAt: record.createdAt,
-    connection: connectionFor(record),
+    connection: connectionFor(record, record.network.mode === 'loopback' ? undefined : remoteHost),
   };
 }
 
@@ -155,30 +156,17 @@ function presentForAttachment(record: DatabaseSummary) {
   };
 }
 
-function connectionHost(record: DatabaseSummary): string {
-  if (record.network.mode === 'loopback') return '127.0.0.1';
-  return firstIpv4(localAddresses()) ?? os.hostname();
-}
-
-function remoteConnectionHost(): string {
-  return firstIpv4(localAddresses()) ?? os.hostname();
+function remoteConnectionHost(db: EngineContext['db']): string {
+  return advertisedServerHost(db) ?? os.hostname();
 }
 
 function policyForPanel(policy: ReturnType<typeof normaliseDatabaseNetworkPolicy>) {
   return includeDatabaseServerAddress(policy, firstIpv4(localAddresses()));
 }
 
-function presentForConnection(record: DatabaseSummary) {
-  const result = present(record);
-  return {
-    ...result,
-    connection: connectionFor(record, connectionHost(record)),
-  };
-}
-
-async function presentWithSize(ctx: EngineContext, record: DatabaseSummary) {
+async function presentWithSize(ctx: EngineContext, record: DatabaseSummary, remoteHost: string) {
   const sizeBytes = await adapterFor(record.engine).sizeOf(ctx, record.name).catch(() => null);
-  return { ...presentForConnection(record), sizeBytes };
+  return { ...present(record, remoteHost), sizeBytes };
 }
 
 export const databasesRouter = router({
@@ -257,6 +245,7 @@ export const databasesRouter = router({
         /** The address this request came from, for the one-click whitelist. */
         yourIp: unmapIpv4(ctx.ip),
         /** What to connect to once it is open. */
+        connectionHost: remoteConnectionHost(ctx.app.db),
         addresses: localAddresses().filter((address) => !address.includes(':')),
         panelIp: firstIpv4(localAddresses()),
         port: databaseEngineInfo(record.engine).port,
@@ -372,12 +361,13 @@ export const databasesRouter = router({
     const live = await reconcile(context, records);
     const allowance = isCustomer ? accountAllowance(context, user.id) : null;
     const storage = isCustomer ? accountStorageAllowance(context, user.id) : null;
+    const remoteHost = remoteConnectionHost(context.db);
 
     return {
       databases: await Promise.all(
         [...live]
           .sort((first, second) => second.createdAt.getTime() - first.createdAt.getTime())
-          .map((record) => presentWithSize(context, record)),
+          .map((record) => presentWithSize(context, record, remoteHost)),
       ),
       limit: allowance?.limit ?? null,
       used: allowance?.used ?? live.length,
@@ -433,6 +423,7 @@ export const databasesRouter = router({
       const account = accountAllowance(context, site.ownerUserId);
       const storage = accountStorageAllowance(context, site.ownerUserId);
       const perSite = siteAllowance(context, site.id);
+      const remoteHost = remoteConnectionHost(context.db);
       const availableDatabases =
         ctx.user!.role === 'user'
           ? []
@@ -448,7 +439,7 @@ export const databasesRouter = router({
           })),
         /** True when a database could be created here right now. */
         installed: availability.some((entry) => entry.ready),
-        databases: await Promise.all(live.map((record) => presentWithSize(context, record))),
+        databases: await Promise.all(live.map((record) => presentWithSize(context, record, remoteHost))),
         /** Existing databases an administrator may move to this website. */
         availableDatabases,
         limit: perSite.limit,
@@ -537,7 +528,7 @@ export const databasesRouter = router({
             // owner says otherwise.
             network: { ...DEFAULT_DATABASE_NETWORK_POLICY },
             createdAt: new Date(),
-          }, remoteConnectionHost()),
+          }, remoteConnectionHost(context.db)),
         };
       } catch (error) {
         throw asTrpcError(error, 'The database could not be created.');

@@ -136,6 +136,24 @@ function errorMessage(error: unknown): string {
 
 /** Every DNS operation may be scoped to one website, and usually is. */
 const SiteScope = z.object({ slug: z.string().min(1).optional() });
+const RecordScope = z.object({ slug: z.string().min(1), zoneId: z.string().min(1) });
+const RecordFields = z.object({
+  type: DnsRecordType,
+  name: z.string().trim().min(1).max(255),
+  content: z.string().min(1).max(2048),
+  ttl: z.number().int().min(1).max(86400),
+  priority: z.number().int().min(0).max(65535).optional(),
+  proxied: z.boolean(),
+});
+
+function assertRecordName(site: { domains: unknown } | null, name: string): void {
+  if (site && !recordBelongsToSite(site, name)) {
+    throw new TRPCError({
+      code: 'BAD_REQUEST',
+      message: 'That record name is outside this website\'s configured domains.',
+    });
+  }
+}
 
 const PointDomain = SiteScope.extend({
   domain: Hostname,
@@ -455,13 +473,44 @@ export const dnsRouter = router({
         // a different one.
         const client = clientFor(ctx.app, input.slug);
         const site = await siteForZone(ctx.app, client, input.slug, input.zoneId);
-        if (site && !recordBelongsToSite(site, input.name)) {
-          throw new TRPCError({
-            code: 'BAD_REQUEST',
-            message: 'That record name is outside this website\'s configured domains.',
-          });
-        }
+        assertRecordName(site, input.name);
         return await client.upsertRecord(input);
+      } catch (error) {
+        toTrpcError(error);
+      }
+    }),
+
+  createRecord: protectedProcedure
+    .input(RecordScope.merge(RecordFields))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const client = clientFor(ctx.app, input.slug);
+        const { slug, ...record } = input;
+        const site = await siteForZone(ctx.app, client, slug, record.zoneId);
+        assertRecordName(site, record.name);
+        return await client.createRecord({ ...record, ttl: record.proxied ? 1 : record.ttl });
+      } catch (error) {
+        toTrpcError(error);
+      }
+    }),
+
+  updateRecord: protectedProcedure
+    .input(RecordScope.extend({
+      recordId: z.string().min(1),
+      changes: RecordFields.partial().refine((value) => Object.keys(value).length > 0, 'No record changes were supplied.'),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      try {
+        const client = clientFor(ctx.app, input.slug);
+        const site = await siteForZone(ctx.app, client, input.slug, input.zoneId);
+        const record = (await client.listRecords(input.zoneId)).find(
+          (candidate) => candidate.id === input.recordId,
+        );
+        if (!record || (site && !recordBelongsToSite(site, record.name))) {
+          throw new TRPCError({ code: 'NOT_FOUND', message: 'That DNS record was not found.' });
+        }
+        if (input.changes.name !== undefined) assertRecordName(site, input.changes.name);
+        return await client.patchRecord(record, input.changes);
       } catch (error) {
         toTrpcError(error);
       }

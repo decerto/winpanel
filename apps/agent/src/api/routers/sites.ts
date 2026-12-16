@@ -29,7 +29,7 @@ import { generateDeployKey, isSshUrl } from '../../sites/ssh-keys.js';
 import { serviceIdFor } from '../../sites/deploy-handler.js';
 import { isPortAnswered } from '../../windows/service-probe.js';
 import { sitesMidDeploy } from '../../windows/watched-services.js';
-import { localAddresses } from '../../tls/panel-certificate.js';
+import { serverAddressInfo } from '../../network/server-address.js';
 import { panelHostnameAmong } from '../../tls/panel-hostname.js';
 import { accessLogExists, logFilesFor } from '../../traffic/collector.js';
 import { readAccessLog, scanFailures, scanRequests } from '../../traffic/failures.js';
@@ -132,11 +132,9 @@ function defaultManifestFor(runtime: Runtime, spaFallback: boolean): SiteManifes
   });
 }
 
-/** `http://<server-ip>:<port>`, the address that works before DNS does. */
-function previewUrlFor(previewPort: number | null): string | null {
+function previewUrlFor(previewPort: number | null, ipv4: string | null): string | null {
   if (previewPort === null) return null;
-  const address = localAddresses().find((ip) => !ip.includes(':')) ?? 'your-server-ip';
-  return `http://${address}:${previewPort}`;
+  return `http://${ipv4 ?? 'your-server-ip'}:${previewPort}`;
 }
 
 const USAGE_CACHE_MS = 60_000;
@@ -195,6 +193,7 @@ export const sitesRouter = router({
 
     const listed = service.list(scope);
     const listedById = new Map(listed.map((site) => [site.id, site]));
+    const previewIpv4 = serverAddressInfo(ctx.app.db).suggestedIpv4;
 
     return listed.map((site) => {
       // Ports are allocated when a site is created, so a port on its own says
@@ -215,7 +214,7 @@ export const sitesRouter = router({
         enabled: site.enabled,
         activePort: site.activeColour === 'blue' ? site.portBlue : site.portGreen,
         previewPort: site.previewPort,
-        previewUrl: previewUrlFor(site.previewPort),
+        previewUrl: previewUrlFor(site.previewPort, previewIpv4),
         lastDeploymentStatus: last?.status ?? null,
         /** How many databases this website has, so the card can offer them. */
         databaseCount: databaseCounts.get(site.id) ?? 0,
@@ -290,7 +289,7 @@ export const sitesRouter = router({
         isSubdomain: site.parentSiteId !== null,
         parentSlug: site.parentSiteId ? service.getById(site.parentSiteId)?.slug ?? null : null,
         sourceKind: (site.source as SiteSource).kind,
-        previewUrl: previewUrlFor(site.previewPort),
+        previewUrl: previewUrlFor(site.previewPort, serverAddressInfo(ctx.app.db).suggestedIpv4),
         /** How many databases this website may have; null means no limit. */
         databaseLimit: site.databaseLimit,
         /** Folder the user should put files in, relative to the site root. */
@@ -371,7 +370,7 @@ export const sitesRouter = router({
         app,
         /** True/false, or null when the site has no preview port. */
         preview,
-        previewUrl: previewUrlFor(site.previewPort),
+        previewUrl: previewUrlFor(site.previewPort, serverAddressInfo(ctx.app.db).suggestedIpv4),
       };
     }),
 
@@ -439,7 +438,7 @@ export const sitesRouter = router({
           status,
           app,
           preview,
-          previewUrl: previewUrlFor(site.previewPort),
+          previewUrl: previewUrlFor(site.previewPort, serverAddressInfo(ctx.app.db).suggestedIpv4),
           /** Whether there is a process a restart could bring back. */
           canRestart: runsAProcess,
         };
@@ -986,7 +985,7 @@ export const sitesRouter = router({
         return {
           ...created,
           jobId,
-          previewUrl: previewUrlFor(created.previewPort),
+          previewUrl: previewUrlFor(created.previewPort, serverAddressInfo(ctx.app.db).suggestedIpv4),
         };
       } catch (error) {
         throw new TRPCError({

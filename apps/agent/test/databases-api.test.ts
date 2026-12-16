@@ -9,6 +9,7 @@ import { createAppContext, type AppContext } from '../src/app-context.js';
 import { createServer } from '../src/server.js';
 import { hostedDatabases, sites, users } from '../src/db/schema.js';
 import { mariadbAdapter } from '../src/databases/mariadb.js';
+import { storePanelHostname } from '../src/tls/panel-hostname.js';
 
 /**
  * Who can see and touch which database, over real HTTP.
@@ -168,6 +169,53 @@ afterEach(async () => {
 });
 
 describe('what a customer can see', () => {
+  it('uses the preferred IPv4 for previews and the panel domain for remote databases', async () => {
+    const siteId = giveSite(freyaId, 'connection-preview');
+    app.db.db.update(sites).set({ previewPort: 7012 }).where(eq(sites.id, siteId)).run();
+    app.db.db.update(hostedDatabases)
+      .set({ networkMode: 'whitelist', networkCidrs: ['203.0.113.15'] })
+      .where(eq(hostedDatabases.id, freyaDatabaseId)).run();
+    const interfaces = vi.spyOn(os, 'networkInterfaces').mockReturnValue({
+      Tailscale: [{
+        address: '100.80.20.30', family: 'IPv4', internal: false,
+        cidr: '100.80.20.30/32', netmask: '255.255.255.255', mac: '',
+      }],
+      Ethernet: [{
+        address: '37.20.30.40', family: 'IPv4', internal: false,
+        cidr: '37.20.30.40/24', netmask: '255.255.255.0', mac: '',
+      }],
+    });
+
+    try {
+      const previewByIp = await call('GET', 'sites.list', freyaCookie);
+      expect(previewByIp.body.result.data[0].previewUrl).toBe('http://37.20.30.40:7012');
+      const databaseByIp = await call('GET', 'databases.listAll', freyaCookie);
+      expect(databaseByIp.body.result.data.databases[0].connection.host).toBe('37.20.30.40');
+
+      const denied = await call('POST', 'system.setPreferredIpv4', freyaCookie, { ipv4: '100.80.20.30' });
+      expect(denied.status).toBe(403);
+      const choose = await call('POST', 'system.setPreferredIpv4', ownerCookie, { ipv4: '100.80.20.30' });
+      expect(choose.status).toBe(200);
+
+      storePanelHostname(app.db, 'panel.example.com');
+      const previewByChoice = await call('GET', 'sites.list', freyaCookie);
+      expect(previewByChoice.body.result.data[0].previewUrl).toBe('http://100.80.20.30:7012');
+      const databaseByName = await call('GET', 'databases.listAll', ownerCookie);
+      expect(databaseByName.body.result.data.databases).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'u_freya_shop', connection: expect.objectContaining({ host: 'panel.example.com' }) }),
+        expect.objectContaining({ name: 'srv_internal', connection: expect.objectContaining({ host: '127.0.0.1' }) }),
+      ]));
+      const access = await call('GET', 'databases.networkAccess', freyaCookie, { id: freyaDatabaseId });
+      expect(access.body.result.data).toMatchObject({
+        connectionHost: 'panel.example.com',
+        panelIp: '100.80.20.30',
+        policy: { mode: 'whitelist', remoteCidrs: expect.arrayContaining(['100.80.20.30', '203.0.113.15']) },
+      });
+    } finally {
+      interfaces.mockRestore();
+    }
+  });
+
   it('lists only the databases they own', async () => {
     const theirs = await call('GET', 'databases.listAll', freyaCookie);
     expect(theirs.body.result.data.databases.map((row: any) => row.name)).toEqual([

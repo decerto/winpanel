@@ -163,9 +163,11 @@ connect. A cloud-provider firewall, router port-forward or NAT rule may also be 
 those are outside the panel's control. Use the server's reachable public address as the
 connection host; never `0.0.0.0`, which is a listener address and not a destination.
 
-Once a database is reachable remotely, the connection details shown in the panel use the
-server's first non-loopback address as a convenience. Replace it with the public address or
-DNS name when the server is behind NAT.
+Once a database is reachable remotely, WinPanel shows the configured **Panel domain** as
+the connection host, or the effective **Preferred IPv4** if no panel domain is set. The
+domain must resolve directly to an address that can accept connections on the database
+port; use a DNS-only record rather than a web proxy. Changing the displayed host does not
+open a port or alter a database whitelist. Local-only databases still use `127.0.0.1`.
 
 ## Moving a database to a website
 

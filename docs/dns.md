@@ -30,7 +30,27 @@ ciphertext are left for an administrator to resolve by reconnecting each root si
 legacy value is retained only until the current Caddy configuration has loaded, allowing an
 autosaved configuration that still refers to `CF_API_TOKEN` to start during the upgrade.
 
+## Managing records
+
+Open the website's **DNS** tab and connect a Cloudflare API token with **Zone > Zone > Read**
+and **Zone > DNS > Edit** for the relevant zones. The token can be supplied by the zone owner;
+their Cloudflare account credentials are not needed. WinPanel only shows zones and records
+within the website's configured domains, even if the token grants access to other zones.
+
+In **Records**, choose the zone to add, edit or delete records. The editor supports A, AAAA,
+CNAME, MX, TXT, SRV, CAA and NS. Click an eligible record's **Proxied** / **DNS only** switch
+to change it without rewriting its target or other records. If several A or AAAA records
+share a name, Cloudflare still proxies that name as long as any of those records is proxied.
+Switching a public website to DNS only exposes the origin and bypasses Cloudflare's edge.
+
 ## Pointing a domain at the server
+
+On a server with several network interfaces, the owner can pick a detected address in
+**Settings > This server > Preferred IPv4**. Automatic selection prefers a public IPv4 over
+a private LAN address or a Tailscale address. WinPanel uses the resulting IPv4 for website
+DNS suggestions and plain HTTP preview links. This setting does not change Windows network
+configuration or publish DNS records. Behind NAT, enter the reachable public IPv4 when
+pointing a website's domain at the server.
 
 `planWebsiteRecords` reads the **whole zone** and reconciles it, rather than upserting the
 two records a website wants. Upserting is only correct on an empty zone; a domain moved
@@ -115,6 +135,7 @@ full-page browser warning.
 | `dns.status` | Whether Cloudflare can be used, and with whose token |
 | `dns.connect` / `dns.disconnect` | Store or clear a root website's token |
 | `dns.zones` / `dns.records` | Read-only views |
-| `dns.upsertRecord` / `dns.deleteRecord` | Direct record editing |
+| `dns.createRecord` / `dns.updateRecord` / `dns.deleteRecord` | Direct record creation, edits and deletion by ID |
+| `dns.upsertRecord` | Create or replace by name and type for existing clients |
 | `dns.previewPointDomain` | The plan, with no side effects |
 | `dns.pointDomainHere` | Applies that plan, then syncs Caddy |

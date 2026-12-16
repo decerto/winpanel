@@ -209,7 +209,7 @@ onMounted(load);
         <p class="hint">Use an IP address or a CIDR range. At least one is needed.</p>
         <p v-if="panelIp" class="hint">
           The panel server address <span class="font-mono">{{ panelIp }}</span> is always included,
-          so applications running on this server can use the same connection details.
+          so applications running on this server are included in the whitelist.
         </p>
         <p v-if="!ownIpUsable" class="hint">
           You are signed in on the server itself, so your own address would let nothing new in.
@@ -229,9 +229,8 @@ onMounted(load);
         Only applications running on this server can connect.
       </p>
 
-      <p v-if="access?.addresses.length && mode !== 'loopback'" class="mt-3 text-xs text-ink-faint">
-        Connect to <span class="font-mono">{{ access.addresses.join(', ') }}</span
-        >, or the server&rsquo;s public address if it is behind a router.
+      <p v-if="access && mode !== 'loopback'" class="mt-3 text-xs text-ink-faint">
+        Connect to <span class="break-all font-mono">{{ access.connectionHost }}:{{ access.port }}</span>.
       </p>
 
       <AlertMessage v-if="error" tone="danger" class="mt-3">{{ error }}</AlertMessage>

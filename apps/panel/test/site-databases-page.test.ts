@@ -60,6 +60,7 @@ vi.mock('../src/lib/api', () => ({
         query: vi.fn(async () => ({
           policy: { mode: 'loopback', remoteCidrs: [] },
           yourIp: '203.0.113.9',
+          connectionHost: 'panel.example.com',
           addresses: ['57.129.70.162'],
           port: 27017,
         })),

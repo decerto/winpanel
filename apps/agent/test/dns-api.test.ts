@@ -76,8 +76,8 @@ function insertSite(input: {
   return id;
 }
 
-function cloudflareResponse(result: unknown): Response {
-  return new Response(JSON.stringify({ success: true, errors: [], result }), {
+function cloudflareResponse(result: unknown, resultInfo?: { page: number; total_pages: number }): Response {
+  return new Response(JSON.stringify({ success: true, errors: [], result, result_info: resultInfo }), {
     status: 200,
     headers: { 'content-type': 'application/json' },
   });
@@ -339,6 +339,20 @@ describe('subdomain DNS', () => {
     expect(foreignUpsert.status).toBe(400);
     expect(foreignUpsert.body.error.message).toMatch(/outside this website/i);
 
+    const foreignCreate = await call('POST', 'dns.createRecord', {
+      slug: 'blog-example-com', zoneId: 'zone-1', type: 'A', name: 'shop.example.com',
+      content: '198.51.100.12', ttl: 1, proxied: false,
+    });
+    expect(foreignCreate.status).toBe(400);
+    const foreignUpdate = await call('POST', 'dns.updateRecord', {
+      slug: 'blog-example-com', zoneId: 'zone-1', recordId: 'sibling-a', changes: { proxied: false },
+    });
+    expect(foreignUpdate.status).toBe(404);
+    const foreignRename = await call('POST', 'dns.updateRecord', {
+      slug: 'blog-example-com', zoneId: 'zone-1', recordId: 'child-a', changes: { name: 'shop.example.com' },
+    });
+    expect(foreignRename.status).toBe(400);
+
     const foreignDelete = await call('POST', 'dns.deleteRecord', {
       slug: 'blog-example-com',
       zoneId: 'zone-1',
@@ -346,7 +360,67 @@ describe('subdomain DNS', () => {
     });
     expect(foreignDelete.status).toBe(404);
     expect(foreignDelete.body.error.message).toMatch(/not found/i);
-    expect(requests.some((request) => /^(POST|PUT|DELETE) /.test(request))).toBe(false);
+    expect(requests.some((request) => /^(POST|PUT|PATCH|DELETE) /.test(request))).toBe(false);
+  });
+});
+
+describe('manual DNS records', () => {
+  it('switches the selected same-name record to DNS only by ID', async () => {
+    const siteId = insertSite({ slug: 'example-com', domains: ['example.com'] });
+    storeSiteCloudflareToken(app.db, app.vault, siteId, 'site-token-value');
+    const first = { id: 'first', type: 'A', name: 'example.com', content: '192.0.2.1', ttl: 1, proxied: true };
+    const selected = { ...first, id: 'selected', content: '192.0.2.2' };
+    const updates: unknown[] = [];
+    const creates: unknown[] = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      const request = new URL(String(input));
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer site-token-value');
+      if (request.pathname.endsWith('/zones')) {
+        return cloudflareResponse([{ id: 'zone-1', name: 'example.com', status: 'active' }]);
+      }
+      if (request.pathname.endsWith('/zones/zone-1/dns_records') && init?.method === 'GET') {
+        return request.searchParams.has('page')
+          ? cloudflareResponse([selected], { page: 2, total_pages: 2 })
+          : cloudflareResponse([first], { page: 1, total_pages: 2 });
+      }
+      if (request.pathname.endsWith('/zones/zone-1/dns_records/selected') && init?.method === 'PATCH') {
+        const changes = JSON.parse(String(init.body));
+        updates.push(changes);
+        Object.assign(selected, changes);
+        return cloudflareResponse(selected);
+      }
+      if (request.pathname.endsWith('/zones/zone-1/dns_records') && init?.method === 'POST') {
+        creates.push(JSON.parse(String(init.body)));
+        return cloudflareResponse({ id: 'third' });
+      }
+      throw new Error(`Unexpected Cloudflare request: ${init?.method} ${request.pathname}`);
+    }) as typeof fetch;
+
+    const response = await call('POST', 'dns.updateRecord', {
+      slug: 'example-com', zoneId: 'zone-1', recordId: 'selected', changes: { proxied: false },
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.body.result.data).toMatchObject({ ...selected, proxied: false });
+
+    const edit = await call('POST', 'dns.updateRecord', {
+      slug: 'example-com', zoneId: 'zone-1', recordId: 'selected',
+      changes: { content: '192.0.2.3', ttl: 300 },
+    });
+    expect(edit.status).toBe(200);
+    expect(edit.body.result.data).toMatchObject({ id: 'selected', content: '192.0.2.3', ttl: 300, proxied: false });
+
+    const enable = await call('POST', 'dns.updateRecord', {
+      slug: 'example-com', zoneId: 'zone-1', recordId: 'selected', changes: { proxied: true },
+    });
+    expect(enable.status).toBe(200);
+    expect(updates).toEqual([{ proxied: false }, { content: '192.0.2.3', ttl: 300 }, { proxied: true, ttl: 1 }]);
+
+    const third = { type: 'A', name: 'example.com', content: '192.0.2.4', ttl: 300, proxied: false };
+    const create = await call('POST', 'dns.createRecord', { slug: 'example-com', zoneId: 'zone-1', ...third });
+    expect(create.status).toBe(200);
+    expect(create.body.result.data).toMatchObject({ ...third, id: 'third' });
+    expect(creates).toEqual([third]);
   });
 });
 

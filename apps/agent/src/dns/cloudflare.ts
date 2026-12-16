@@ -142,21 +142,47 @@ function parseSrv(
  * Cloudflare still *returns* them as one string, so the rest of the panel deals
  * in strings and the split happens only here.
  */
+function recordData(record: Omit<DnsRecord, 'id'>): Record<string, unknown> {
+  if (record.type === 'CAA') return { data: parseCaa(record.content) };
+  if (record.type === 'SRV') return { data: parseSrv(record.content, record.priority) };
+  return {
+    content: record.content,
+    ...(record.type === 'MX' && record.priority !== undefined ? { priority: record.priority } : {}),
+  };
+}
+
 function recordPayload(record: Omit<DnsRecord, 'id'>): Record<string, unknown> {
-  const base = {
+  return {
     type: record.type,
     name: record.name,
     ttl: record.ttl,
     proxied: record.proxied,
+    ...recordData(record),
   };
+}
 
-  if (record.type === 'CAA') return { ...base, data: parseCaa(record.content) };
-  if (record.type === 'SRV') return { ...base, data: parseSrv(record.content, record.priority) };
+interface CloudflareDnsRecord {
+  id: string;
+  type: string;
+  name: string;
+  content: string;
+  ttl: number;
+  priority?: number;
+  proxied?: boolean;
+  proxiable?: boolean;
+}
 
+function presentRecord(zoneId: string, record: CloudflareDnsRecord) {
   return {
-    ...base,
+    id: record.id,
+    zoneId,
+    type: record.type as DnsRecordType,
+    name: record.name,
     content: record.content,
+    ttl: record.ttl,
     ...(record.priority !== undefined ? { priority: record.priority } : {}),
+    proxied: record.proxied ?? false,
+    ...(record.proxiable !== undefined ? { proxiable: record.proxiable } : {}),
   };
 }
 
@@ -290,29 +316,16 @@ export class CloudflareClient {
     return matches[0] ?? null;
   }
 
-  async listRecords(zoneId: string): Promise<DnsRecord[]> {
-    const payload = await this.request<
-      Array<{
-        id: string;
-        type: string;
-        name: string;
-        content: string;
-        ttl: number;
-        priority?: number;
-        proxied?: boolean;
-      }>
-    >('GET', `/zones/${zoneId}/dns_records?per_page=500`);
-
-    return payload.result.map((record) => ({
-      id: record.id,
-      zoneId,
-      type: record.type as DnsRecordType,
-      name: record.name,
-      content: record.content,
-      ttl: record.ttl,
-      ...(record.priority !== undefined ? { priority: record.priority } : {}),
-      proxied: record.proxied ?? false,
-    }));
+  async listRecords(zoneId: string): Promise<Array<DnsRecord & { proxiable?: boolean }>> {
+    const records: CloudflareDnsRecord[] = [];
+    for (let page = 1; ; page++) {
+      const payload = await this.request<CloudflareDnsRecord[]>(
+        'GET', `/zones/${zoneId}/dns_records?per_page=500${page > 1 ? `&page=${page}` : ''}`,
+      );
+      records.push(...payload.result);
+      if (page >= (payload.result_info?.total_pages ?? 1)) break;
+    }
+    return records.map((record) => presentRecord(zoneId, record));
   }
 
   /** The hostnames the zone's MX records point at, so they can be protected. */
@@ -346,6 +359,26 @@ export class CloudflareClient {
     );
 
     return record;
+  }
+
+  async patchRecord(record: DnsRecord, changes: Partial<Omit<DnsRecord, 'id' | 'zoneId'>>) {
+    if (!record.id) throw new CloudflareError('That record has no identifier.');
+    const next = { ...record, ...changes };
+    await this.assertSafeToWrite(next);
+
+    const { content, priority, ...fields } = changes;
+    const payload = await this.request<CloudflareDnsRecord>(
+      'PATCH',
+      `/zones/${record.zoneId}/dns_records/${record.id}`,
+      {
+        ...fields,
+        ...(fields.type !== undefined || content !== undefined || priority !== undefined
+          ? recordData(next)
+          : {}),
+        ...(fields.proxied === true ? { ttl: 1 } : {}),
+      },
+    );
+    return presentRecord(record.zoneId, payload.result);
   }
 
   async deleteRecord(zoneId: string, recordId: string): Promise<void> {

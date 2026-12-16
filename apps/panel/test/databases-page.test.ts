@@ -81,6 +81,7 @@ vi.mock('../src/lib/api', () => ({
         query: vi.fn(async () => ({
           policy: { mode: 'loopback', remoteCidrs: [] },
           yourIp: '203.0.113.9',
+          connectionHost: 'panel.example.com',
           addresses: ['57.129.70.162'],
           port: 5432,
         })),
@@ -473,5 +474,6 @@ describe('what the page offers', () => {
     await flushPromises();
 
     expect(wrapper.text()).toContain('Add my IP (203.0.113.9)');
+    expect(wrapper.text()).toContain('panel.example.com:5432');
   });
 });
